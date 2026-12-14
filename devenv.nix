@@ -9,8 +9,9 @@
 
   packages = with pkgs; [
     git
-    go_1_26
+    go_1_27
     just
+    python3 # Token helper and its tests.
   ];
 
   scripts.check.exec = "just check";

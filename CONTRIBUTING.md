@@ -2,7 +2,7 @@
 
 ## Development environment
 
-The project uses Go 1.26, `devenv`, and `just`.
+The project uses Go 1.27.4 or newer, `devenv`, and `just`. The development shell also provides Python 3 for the Cloudflare token helper and its tests.
 
 Enter the development shell with direnv:
 
