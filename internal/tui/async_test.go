@@ -45,7 +45,7 @@ type programHarness struct {
 
 func startProgram(t *testing.T, ctx context.Context, client API) *programHarness {
 	t.Helper()
-	h := &programHarness{t: t, done: make(chan struct{}), events: make(chan struct{}, 256), output: &lockedOutput{}}
+	h := &programHarness{t: t, done: make(chan struct{}), events: make(chan struct{}, 1), output: &lockedOutput{}}
 	started := make(chan struct{})
 	var ready sync.Once
 	options := []tea.ProgramOption{func(p *tea.Program) {
@@ -59,8 +59,14 @@ func startProgram(t *testing.T, ctx context.Context, client API) *programHarness
 			return nil
 		}
 		switch msg.(type) {
-		case pageMsg, filterMsg:
-			h.events <- struct{}{}
+		case pageMsg, filterMsg, appliedMsg:
+			// A wakeup asks await to probe again; that probe runs after this
+			// message's Update. Coalesce notifications so an idle waiter can
+			// never block the program's event loop.
+			select {
+			case h.events <- struct{}{}:
+			default:
+			}
 		}
 		return msg
 	})}
@@ -136,6 +142,72 @@ func assertViewFits(t *testing.T, m model) {
 	for _, line := range strings.Split(plain, "\n") {
 		if width := ansi.StringWidth(line); width > m.width {
 			t.Fatalf("view width %d > %d:\n%s", width, m.width, plain)
+		}
+	}
+}
+
+func TestProgramHarnessAsyncNotifications(t *testing.T) {
+	entered := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h := startProgram(t, ctx, &cloudflare.Client{BaseURL: server.URL, HTTPClient: server.Client()})
+	waitBarrier(t, entered)
+
+	// Deliver the apply result only after await has inspected the old model.
+	// The gated startup read cannot supply a page notification to mask a
+	// missing apply notification, regardless of event-loop scheduling.
+	h.await(func(m model) bool {
+		if !m.interrupted {
+			h.p.Send(appliedMsg{generation: m.applyGeneration, err: context.Canceled})
+		}
+		return m.interrupted
+	})
+
+	// Wait notifications are coalesced hints, not a queue of results. Leave
+	// them unread through a burst larger than the old 256-entry buffer and
+	// require the program to reach a probe barrier without blocking.
+	messages := []tea.Msg{
+		pageMsg{generation: ^uint64(0)},
+		filterMsg{data: ^uint64(0)},
+		appliedMsg{generation: ^uint64(0)},
+	}
+	for _, msg := range messages {
+		done := make(chan struct{})
+		go func() {
+			for range 300 {
+				h.p.Send(msg)
+			}
+			reply := make(chan model, 1)
+			h.p.Send(modelProbe{reply: reply})
+			<-reply
+			close(done)
+		}()
+		// If blocking notification sends regress, drain them on failure so
+		// the sender and program can still shut down cleanly.
+		defer func() {
+			for {
+				select {
+				case <-h.events:
+				case <-done:
+					return
+				}
+			}
+		}()
+		waitBarrier(t, done)
+		select {
+		case <-h.events:
+		default:
+			t.Fatalf("%T did not notify asynchronous waiters", msg)
+		}
+		select {
+		case <-h.events:
+			t.Fatalf("%T notifications were not coalesced", msg)
+		default:
 		}
 	}
 }
