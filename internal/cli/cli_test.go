@@ -2,13 +2,21 @@ package cli
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/zalando/go-keyring"
 
@@ -367,6 +375,190 @@ func TestProgressDisplayAnimatesAndClearsInteractiveLine(t *testing.T) {
 	got := output.String()
 	if !strings.Contains(got, "\r\x1b[2K") || !strings.Contains(got, "waiting for operation") {
 		t.Fatalf("interactive progress output = %q", got)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Route production command requests to a synthetic server, never Cloudflare.
+func routeCloudflareRequests(t *testing.T, handler http.Handler) {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	base, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := server.Client().Transport
+	original := http.DefaultTransport
+	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "api.cloudflare.com" {
+			return nil, fmt.Errorf("unexpected host %q", r.URL.Host)
+		}
+		cloned := r.Clone(r.Context())
+		cloned.URL.Scheme = base.Scheme
+		cloned.URL.Host = base.Host
+		return transport.RoundTrip(cloned)
+	})
+	t.Cleanup(func() { http.DefaultTransport = original })
+}
+
+func TestLoginVerifiesOnlyFirstConfiguredListPageBeforeStoringToken(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	keyring.MockInit()
+	var requests atomic.Int32
+	routeCloudflareRequests(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Method != http.MethodGet || r.URL.Path != "/client/v4/accounts/login-account/rules/lists/login-list/items" || r.URL.Query().Get("per_page") != "500" || r.Header.Get("Authorization") != "Bearer synthetic-login-token" {
+			t.Errorf("unexpected login verification request: %s %s", r.Method, r.URL)
+		}
+		page := 1
+		if cursor := r.URL.Query().Get("cursor"); cursor != "" {
+			var err error
+			page, err = strconv.Atoi(cursor)
+			if err != nil || page < 2 || page > 20 {
+				t.Errorf("unexpected cursor %q", cursor)
+				http.Error(w, "invalid cursor", http.StatusBadRequest)
+				return
+			}
+		}
+		items := make([]map[string]any, 500)
+		for i := range items {
+			items[i] = map[string]any{"id": fmt.Sprintf("id-%d-%d", page, i), "redirect": map[string]any{
+				"source_url": fmt.Sprintf("https://source.example/%d/%d", page, i), "target_url": "https://target.example", "status_code": 301,
+			}}
+		}
+		next := ""
+		if page < 20 {
+			next = strconv.Itoa(page + 1)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": items, "result_info": map[string]any{"cursors": map[string]any{"after": next}}})
+	}))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	root := NewRootCmd()
+	root.SetContext(ctx)
+	root.SetArgs([]string{"--account-id", "login-account", "--list-id", "login-list", "login", "--token-stdin"})
+	root.SetIn(strings.NewReader("synthetic-login-token\n"))
+	var output bytes.Buffer
+	root.SetOut(&output)
+	root.SetErr(&output)
+	if err := root.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("login verification requests = %d, want 1", requests.Load())
+	}
+	if got, err := keyring.Get(auth.KeyringService, auth.KeyringUser+":login-account"); err != nil || got != "synthetic-login-token" {
+		t.Fatal("verified token was not stored in the account keychain entry")
+	}
+	if strings.Contains(output.String(), "synthetic-login-token") {
+		t.Fatal("login printed the API token")
+	}
+	t.Logf("login verification fetched %d page of 500 items before storing the token, despite a next cursor", requests.Load())
+}
+
+func TestLoginAcceptsEmptyListButDoesNotStoreUnverifiedTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		ok     bool
+	}{
+		{name: "empty list", status: http.StatusOK, body: `{"success":true,"result":[]}`, ok: true},
+		{name: "missing result", status: http.StatusOK, body: `{"success":true}`},
+		{name: "null result", status: http.StatusOK, body: `{"success":true,"result":null}`},
+		{name: "denied access", status: http.StatusForbidden, body: `{"success":false,"errors":[{"message":"denied"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			keyring.MockInit()
+			user := auth.KeyringUser + ":login-account"
+			if err := keyring.Set(auth.KeyringService, user, "previous-synthetic-token"); err != nil {
+				t.Fatal(err)
+			}
+			var requests atomic.Int32
+			routeCloudflareRequests(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if r.URL.Path != "/client/v4/accounts/login-account/rules/lists/login-list/items" || r.URL.Query().Has("cursor") {
+					t.Errorf("unexpected login verification scope: %s", r.URL)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			root := NewRootCmd()
+			root.SetArgs([]string{"--account-id", "login-account", "--list-id", "login-list", "auth", "login", "--token-stdin"})
+			root.SetIn(strings.NewReader("new-synthetic-token\n"))
+			var output bytes.Buffer
+			root.SetOut(&output)
+			root.SetErr(&output)
+			err := root.Execute()
+			if (err == nil) != tc.ok || requests.Load() != 1 {
+				t.Fatalf("login error = %v, requests %d", err, requests.Load())
+			}
+			want := "previous-synthetic-token"
+			if tc.ok {
+				want = "new-synthetic-token"
+			}
+			if got, getErr := keyring.Get(auth.KeyringService, user); getErr != nil || got != want {
+				t.Fatal("login overwrote the prior keychain token without successful verification")
+			}
+			if strings.Contains(output.String(), "synthetic-token") || (err != nil && strings.Contains(err.Error(), "synthetic-token")) {
+				t.Fatal("login exposed an API token")
+			}
+		})
+	}
+}
+
+func TestReadCommandsPublishNothingWhenLaterPageFails(t *testing.T) {
+	for _, command := range []string{"list", "search", "export stdout", "export file"} {
+		t.Run(command, func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			t.Setenv(auth.TokenEnv, "synthetic-read-token")
+			var requests atomic.Int32
+			routeCloudflareRequests(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if r.URL.Path != "/client/v4/accounts/read-account/rules/lists/read-list/items" {
+					t.Errorf("unexpected read scope: %s", r.URL)
+				}
+				if r.URL.Query().Get("cursor") == "" {
+					_, _ = io.WriteString(w, `{"success":true,"result":[{"id":"one","redirect":{"source_url":"https://source.example","target_url":"https://target.example","status_code":301}}],"result_info":{"cursors":{"after":"next"}}}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"success":true,"result":null}`)
+			}))
+			path := filepath.Join(t.TempDir(), "existing.csv")
+			const previous = "previous export must survive\n"
+			if err := os.WriteFile(path, []byte(previous), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"--account-id", "read-account", "--list-id", "read-list"}
+			switch command {
+			case "list":
+				args = append(args, "list", "--format", "json")
+			case "search":
+				args = append(args, "search", "source", "--format", "csv")
+			case "export stdout":
+				args = append(args, "export", "-")
+			case "export file":
+				args = append(args, "export", path)
+			}
+			root := NewRootCmd()
+			root.SetArgs(args)
+			var output bytes.Buffer
+			root.SetOut(&output)
+			root.SetErr(&output)
+			err := root.Execute()
+			if err == nil || !strings.Contains(err.Error(), "request 2:") || requests.Load() != 2 || output.Len() != 0 {
+				t.Fatalf("failed read output %q, error %v, requests %d", output.String(), err, requests.Load())
+			}
+			if got, readErr := os.ReadFile(path); readErr != nil || string(got) != previous {
+				t.Fatalf("failed read replaced an existing export: %q, %v", got, readErr)
+			}
+		})
 	}
 }
 

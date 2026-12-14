@@ -139,36 +139,25 @@ func (o BulkOperation) terminal() (done, success bool) {
 	}
 }
 
+// ListItems traverses the complete live list, returning no partial data if any
+// page fails or the server reuses a pagination cursor.
 func (c *Client) ListItems(ctx context.Context, accountID, listID string) ([]domain.Redirect, error) {
-	const perPage = 500 // Cloudflare's documented maximum for list items.
 	var all []domain.Redirect
+	var history CursorHistory
 	cursor := ""
-	seen := make(map[string]struct{})
 	for requestNumber := 1; ; requestNumber++ {
-		query := url.Values{"per_page": {strconv.Itoa(perPage)}}
-		if cursor != "" {
-			query.Set("cursor", cursor)
-		}
-		path := c.listPath(accountID, listID) + "?" + query.Encode()
-		response, err := doJSON[[]RedirectItem](ctx, c, http.MethodGet, path, nil)
+		page, err := c.ListItemsPage(ctx, accountID, listID, cursor)
 		if err != nil {
 			return nil, fmt.Errorf("list redirect items request %d: %w", requestNumber, err)
 		}
-		for _, item := range response.Result {
-			all = append(all, item.domain())
+		if err := history.Check(cursor, page.NextCursor); err != nil {
+			return nil, fmt.Errorf("list redirect items request %d: %w", requestNumber, err)
 		}
-		next := response.ResultInfo.Cursors.After
-		if next == "" {
+		all = append(all, page.Items...)
+		if page.NextCursor == "" {
 			return all, nil
 		}
-		if next == cursor {
-			return nil, fmt.Errorf("list redirect items: Cloudflare repeated pagination cursor %q", next)
-		}
-		if _, exists := seen[next]; exists {
-			return nil, fmt.Errorf("list redirect items: Cloudflare reused pagination cursor %q", next)
-		}
-		seen[next] = struct{}{}
-		cursor = next
+		cursor = page.NextCursor
 	}
 }
 

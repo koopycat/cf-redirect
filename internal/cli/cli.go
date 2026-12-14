@@ -538,7 +538,7 @@ func loginCmd(o *options) *cobra.Command {
 		if token == "" {
 			return fmt.Errorf("API token must not be empty")
 		}
-		if _, err := (&cloudflare.Client{Token: token}).ListItems(cmd.Context(), cfg.AccountID, cfg.ListID); err != nil {
+		if err := (&cloudflare.Client{Token: token}).VerifyListAccess(cmd.Context(), cfg.AccountID, cfg.ListID); err != nil {
 			return fmt.Errorf("verify API token against configured redirect list: %w", err)
 		}
 		if err := resolver.Store(token); err != nil {
@@ -591,5 +591,5 @@ func runTUI(cmd *cobra.Command, o *options) error {
 	if err != nil {
 		return err
 	}
-	return tui.Run(api, cfg.AccountID, cfg.ListID)
+	return tui.Run(cmd.Context(), api, cfg.AccountID, cfg.ListID)
 }

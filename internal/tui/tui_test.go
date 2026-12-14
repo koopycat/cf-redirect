@@ -14,6 +14,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/koopycat/cf-redirect/internal/cloudflare"
 	"github.com/koopycat/cf-redirect/internal/domain"
 	"github.com/koopycat/cf-redirect/internal/planner"
 )
@@ -21,6 +22,9 @@ import (
 func readyModel(items ...domain.Redirect) model {
 	m := newModel(nil, "account", "list")
 	m.loading = false
+	m.ready = true
+	m.status = fmt.Sprintf("%d live redirects", len(items))
+	m.configureHelp()
 	m.items = items
 	m.redirects.SetItems(redirectItems(items))
 	m.width = 80
@@ -43,8 +47,19 @@ func typeText(t *testing.T, m model, value string) model {
 
 func update(t *testing.T, m model, msg tea.Msg) model {
 	t.Helper()
-	updated, _ := m.Update(msg)
-	return updated.(model)
+	updated, cmd := m.Update(msg)
+	m = updated.(model)
+	// Terminal page commands contain only the asynchronous filter result.
+	// HTTP/spinner commands in other unit tests are intentionally not run;
+	// the real-program tests exercise those complete asynchronous flows.
+	if page, ok := msg.(pageMsg); ok && page.err == nil && page.page.NextCursor == "" {
+		m = drainFilterCommands(m, cmd)
+	}
+	return m
+}
+
+func completePage(m model, items []domain.Redirect) pageMsg {
+	return pageMsg{generation: m.generation, cursor: m.cursor, page: cloudflare.ItemsPage{Items: items}}
 }
 
 func TestApplyErrorPersistsThroughReloadUntilDismissed(t *testing.T) {
@@ -52,7 +67,7 @@ func TestApplyErrorPersistsThroughReloadUntilDismissed(t *testing.T) {
 	// Simulate: apply fails, then a successful reload arrives. The error must
 	// survive the reload so the user can read it.
 	first := update(t, m, appliedMsg{err: errors.New("bulk operation ended with status failed")})
-	got := update(t, first, loadedMsg{items: nil, err: nil})
+	got := update(t, first, completePage(first, nil))
 	if got.err == nil {
 		t.Fatal("apply error was cleared by the reload before the user read it")
 	}
@@ -133,7 +148,7 @@ func TestLoadAfterResizeFitsScreenWithHelp(t *testing.T) {
 	}
 	m := newModel(nil, "account", "list")
 	m = update(t, m, tea.WindowSizeMsg{Width: 100, Height: 20})
-	m = update(t, m, loadedMsg{items: items})
+	m = update(t, m, completePage(m, items))
 	lines := strings.Split(ansi.Strip(m.View().Content), "\n")
 	if len(lines) > 20 || !strings.Contains(lines[len(lines)-1], "quit") {
 		t.Fatalf("view has %d lines for a 20-line terminal; last line %q", len(lines), lines[len(lines)-1])
@@ -152,12 +167,13 @@ func TestReloadPreservesFilteredSelectionByID(t *testing.T) {
 		t.Fatalf("precondition selection = %#v, %v", current, ok)
 	}
 
-	m = update(t, m, loadedMsg{items: []domain.Redirect{
+	m.startLoad()
+	m = update(t, m, completePage(m, []domain.Redirect{
 		{ID: "inserted", Source: "inserted.example", Target: "https://target.example/inserted"},
 		{ID: "one", Source: "match-one.example", Target: "https://target.example/one"},
 		{ID: "other", Source: "other.example", Target: "https://target.example/other"},
 		{ID: "two", Source: "match-two.example", Target: "https://target.example/two"},
-	}})
+	}))
 	if current, ok := m.current(); !ok || current.ID != "two" {
 		t.Fatalf("selection after reload = %#v, %v", current, ok)
 	}

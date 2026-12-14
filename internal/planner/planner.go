@@ -142,6 +142,10 @@ func ImportUpsert(current []domain.Redirect, imported []domain.Redirect) (Plan, 
 	if err := validateCurrent(current); err != nil {
 		return Plan{}, err
 	}
+	bySource := make(map[string]*domain.Redirect, len(current))
+	for i := range current {
+		bySource[current[i].Source] = &current[i]
+	}
 	seen := make(map[string]struct{}, len(imported))
 	plan := Plan{Changes: make([]Change, 0, len(imported))}
 	for _, candidate := range imported {
@@ -152,7 +156,7 @@ func ImportUpsert(current []domain.Redirect, imported []domain.Redirect) (Plan, 
 			return Plan{}, fmt.Errorf("duplicate imported source %q", candidate.Source)
 		}
 		seen[candidate.Source] = struct{}{}
-		old := findBySource(current, candidate.Source)
+		old := bySource[candidate.Source]
 		if old == nil {
 			candidate.ID = ""
 			candidate.PreserveQueryString = true

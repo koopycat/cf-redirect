@@ -10,6 +10,9 @@ test:
     go test ./...
     bash scripts/create-cloudflare-token_test.sh
 
+bench:
+    go test -run '^$' -bench . -benchmem ./internal/planner ./internal/tui ./internal/cloudflare
+
 race:
     go test -race ./...
 

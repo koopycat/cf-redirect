@@ -13,6 +13,7 @@ import (
 	"charm.land/bubbles/v2/help"
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/list"
+	"charm.land/bubbles/v2/paginator"
 	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
@@ -55,12 +56,17 @@ func newStyles(isDark bool) styles {
 	}
 }
 
-type api interface{ app.RedirectAPI }
-type loadedMsg struct {
-	items []domain.Redirect
-	err   error
+// API adds progressive reads to the executor's deliberately narrow interface.
+type API interface {
+	app.RedirectAPI
+	ListItemsPage(context.Context, string, string, string) (cloudflare.ItemsPage, error)
 }
-type appliedMsg struct{ err error }
+
+type appliedMsg struct {
+	generation uint64
+	report     app.Report
+	err        error
+}
 
 type progressTracker struct {
 	mu      sync.RWMutex
@@ -88,25 +94,27 @@ const (
 )
 
 type keys struct {
-	add, edit, delete, cancel, quit key.Binding
+	add, edit, delete, refresh, cancel, quit key.Binding
 }
 
 func newKeys() keys {
 	return keys{
-		add:    key.NewBinding(key.WithKeys("a"), key.WithHelp("a", "add")),
-		edit:   key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit")),
-		delete: key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "delete")),
-		cancel: key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "back")),
-		quit:   key.NewBinding(key.WithKeys("q", "ctrl+c"), key.WithHelp("q", "quit")),
+		add:     key.NewBinding(key.WithKeys("a"), key.WithHelp("a", "add")),
+		edit:    key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit")),
+		delete:  key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "delete")),
+		refresh: key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "refresh/retry")),
+		cancel:  key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "back")),
+		quit:    key.NewBinding(key.WithKeys("q", "ctrl+c"), key.WithHelp("q", "quit")),
 	}
 }
 
 // redirectItem is the small adapter between the domain model and bubbles/list.
-type redirectItem struct{ redirect domain.Redirect }
-
-func (i redirectItem) FilterValue() string {
-	return strings.Join([]string{i.redirect.Source, i.redirect.Target, i.redirect.Comment}, " ")
+type redirectItem struct {
+	redirect domain.Redirect
+	search   string
 }
+
+func (i redirectItem) FilterValue() string { return i.search }
 
 type redirectDelegate struct {
 	narrow bool
@@ -154,35 +162,70 @@ func (d redirectDelegate) Render(w io.Writer, m list.Model, index int, value lis
 }
 
 type model struct {
-	api               api
-	accountID, listID string
-	items             []domain.Redirect
-	redirects         list.Model
-	mode              mode
-	source, target    textinput.Model
-	editing           bool
-	plan              planner.Plan
-	loading           bool
-	applying          bool
-	applyCancel       context.CancelFunc
-	progress          *progressTracker
-	interrupted       bool
-	err               error
-	status            string
-	width, height     int
-	spin              spinner.Model
-	keys              keys
-	styles            styles
+	api                API
+	ctx                context.Context
+	cancel             context.CancelFunc
+	loadCtx            context.Context
+	loadCancel         context.CancelFunc
+	generation         uint64
+	cursor             string
+	cursors            cloudflare.CursorHistory
+	incoming           []domain.Redirect
+	incomingItems      []list.Item
+	refreshing         bool
+	ready              bool
+	incomplete         bool
+	blocked            bool
+	unresolved         bool
+	lastReport         app.Report
+	nextErr            error
+	dataRevision       uint64
+	queryRevision      uint64
+	navigationRevision uint64
+	filterRestore      *selection
+	accountID, listID  string
+	items              []domain.Redirect
+	redirects          list.Model
+	mode               mode
+	source, target     textinput.Model
+	editing            bool
+	plan               planner.Plan
+	loading            bool
+	applying           bool
+	applyCancel        context.CancelFunc
+	applyGeneration    uint64
+	progress           *progressTracker
+	interrupted        bool
+	err                error
+	status             string
+	width, height      int
+	spin               spinner.Model
+	keys               keys
+	styles             styles
 }
 
 // Run starts the full-screen terminal interface.
-func Run(client app.RedirectAPI, accountID, listID string) error {
-	m := newModel(client, accountID, listID)
-	_, err := tea.NewProgram(m).Run()
+func Run(ctx context.Context, client API, accountID, listID string) error {
+	return run(ctx, client, accountID, listID)
+}
+
+// run also allows the asynchronous lifecycle to be exercised without a real
+// terminal. Every exit, including program errors, cancels arbitrary HTTP cmds.
+func run(ctx context.Context, client API, accountID, listID string, options ...tea.ProgramOption) error {
+	m := newModelContext(ctx, client, accountID, listID)
+	defer m.cancel()
+	// Normal quit cancels work immediately, but must let Bubble Tea shut down
+	// gracefully. Only cancellation by the caller should kill the program.
+	options = append(options, tea.WithContext(ctx))
+	_, err := tea.NewProgram(m, options...).Run()
 	return err
 }
 
-func newModel(client api, accountID, listID string) model {
+func newModel(client API, accountID, listID string) model {
+	return newModelContext(context.Background(), client, accountID, listID)
+}
+
+func newModelContext(ctx context.Context, client API, accountID, listID string) model {
 	keys := newKeys()
 	redirects := list.New(nil, redirectDelegate{}, 0, 0)
 	redirects.SetShowTitle(false)
@@ -190,6 +233,9 @@ func newModel(client api, accountID, listID string) model {
 	redirects.SetShowStatusBar(true)
 	redirects.SetShowPagination(true)
 	redirects.SetShowHelp(true)
+	// Avoid constructing thousands of dots on every resize/update before
+	// Bubbles decides they will not fit and falls back to numeric pagination.
+	redirects.Paginator.Type = paginator.Arabic
 	redirects.SetStatusBarItemName("redirect", "redirects")
 	redirects.Filter = list.UnsortedFilter
 	redirects.FilterInput.Prompt = "Search: "
@@ -197,10 +243,6 @@ func newModel(client api, accountID, listID string) model {
 	redirects.KeyMap.Filter = key.NewBinding(key.WithKeys("/"), key.WithHelp("/", "search"))
 	redirects.KeyMap.NextPage = key.NewBinding(key.WithKeys("right", "l", "pgdown", "f"), key.WithHelp("→/l/pgdn", "next page"))
 	redirects.KeyMap.Quit = keys.quit
-	redirects.AdditionalShortHelpKeys = func() []key.Binding {
-		return []key.Binding{keys.add, keys.edit, keys.delete}
-	}
-	redirects.AdditionalFullHelpKeys = redirects.AdditionalShortHelpKeys
 
 	source := textinput.New()
 	source.Prompt = "Source URL: "
@@ -223,6 +265,8 @@ func newModel(client api, accountID, listID string) model {
 		status:    "Loading redirects…",
 		progress:  &progressTracker{},
 	}
+	m.ctx, m.cancel = context.WithCancel(ctx)
+	m.startLoad()
 	m.applyStyles(newStyles(true))
 	return m
 }
@@ -264,7 +308,7 @@ func (m *model) applyStyles(s styles) {
 }
 
 func (m *model) setDelegate() {
-	m.redirects.SetDelegate(redirectDelegate{narrow: m.width < 75, styles: m.styles})
+	m.redirects.SetDelegate(redirectDelegate{narrow: m.width < 75 && m.height >= 8, styles: m.styles})
 }
 
 func (m model) Init() tea.Cmd {
@@ -272,15 +316,18 @@ func (m model) Init() tea.Cmd {
 }
 
 func (m model) load() tea.Cmd {
+	client, ctx := m.api, m.loadCtx
+	accountID, listID, generation, cursor := m.accountID, m.listID, m.generation, m.cursor
 	return func() tea.Msg {
-		items, err := m.api.ListItems(context.Background(), m.accountID, m.listID)
-		return loadedMsg{items, err}
+		page, err := client.ListItemsPage(ctx, accountID, listID, cursor)
+		return pageMsg{generation: generation, cursor: cursor, page: page, err: err}
 	}
 }
 
 func (m model) apply(ctx context.Context) tea.Cmd {
 	plan := m.plan
 	progress := m.progress
+	generation := m.applyGeneration
 	return func() tea.Msg {
 		executor := app.Executor{
 			API:          m.api,
@@ -290,21 +337,47 @@ func (m model) apply(ctx context.Context) tea.Cmd {
 			Progress:     progress.set,
 			LiveProgress: true,
 		}
-		_, err := executor.Apply(ctx, plan)
-		return appliedMsg{err}
+		report, err := executor.Apply(ctx, plan)
+		return appliedMsg{generation: generation, report: report, err: err}
 	}
 }
 
 func (m *model) resizeList() {
 	m.setDelegate()
-	// Header, operation status, and their separator are outside the list.
-	m.redirects.SetSize(max(1, m.width), max(1, m.height-3))
+	// Keep provenance and read-only state outside the list, even when search
+	// hides the list's own status bar. Short terminals prioritize rows/help.
+	m.redirects.SetShowStatusBar(m.height >= 12)
+	m.redirects.SetShowPagination(m.height >= 10)
+	m.redirects.SetShowHelp(false)
+	m.redirects.Help.ShowAll = m.redirects.Help.ShowAll && m.height >= 16
+	m.redirects.Help.SetWidth(max(1, m.width))
+	helpHeight := 0
+	if m.height >= 7 {
+		helpHeight = lipgloss.Height(m.listHelp())
+	}
+	minimumListHeight := 2 // filter line and one wide row
+	if m.width < 75 && m.height >= 8 {
+		minimumListHeight++ // stacked source/target
+	}
+	if m.height >= 12 {
+		minimumListHeight++ // list status
+	}
+	if m.height >= 10 {
+		minimumListHeight += 2 // paginator and separator
+	}
+	if m.redirects.Help.ShowAll && 4+helpHeight+minimumListHeight > m.height {
+		m.redirects.Help.ShowAll = false
+		helpHeight = lipgloss.Height(m.listHelp())
+	}
+	m.redirects.SetSize(max(1, m.width), max(1, m.height-4-helpHeight))
+	// Searching an empty/withdrawn dataset is still useful during a load.
+	m.redirects.KeyMap.Filter.SetEnabled(!m.redirects.SettingFilter())
 }
 
 func redirectItems(items []domain.Redirect) []list.Item {
 	result := make([]list.Item, len(items))
 	for i, item := range items {
-		result[i] = redirectItem{redirect: item}
+		result[i] = redirectItem{redirect: item, search: strings.Join([]string{item.Source, item.Target, item.Comment}, " ")}
 	}
 	return result
 }
@@ -320,44 +393,25 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.BackgroundColorMsg:
 		m.applyStyles(newStyles(v.IsDark()))
 	case spinner.TickMsg:
-		if !m.loading && !m.applying {
+		if m.loading || m.applying {
+			var cmd tea.Cmd
+			m.spin, cmd = m.spin.Update(v)
+			cmds = append(cmds, cmd)
+		}
+	case filterMsg:
+		m.acceptFilter(v)
+	case list.FilterMatchesMsg:
+		// Untagged results cannot prove which query or immutable dataset they
+		// belong to. Every list command is wrapped, including nested batches.
+	case pageMsg:
+		cmds = append(cmds, m.acceptPage(v))
+	case appliedMsg:
+		if v.generation != m.applyGeneration {
 			break
 		}
-		var cmd tea.Cmd
-		m.spin, cmd = m.spin.Update(v)
-		cmds = append(cmds, cmd)
-	case list.FilterMatchesMsg:
-		var cmd tea.Cmd
-		m.redirects, cmd = m.redirects.Update(v)
-		cmds = append(cmds, cmd)
-	case loadedMsg:
-		m.loading = false
-		// Only adopt a new load error; never clear an apply error the user has
-		// not had a chance to read yet.
-		if v.err != nil {
-			m.err = v.err
-		}
-		if v.err == nil {
-			selectedID := ""
-			if selected, ok := m.current(); ok {
-				selectedID = selected.ID
-			}
-			filter := m.redirects.FilterValue()
-			m.items = v.items
-			m.redirects.SetItems(redirectItems(v.items))
-			if filter != "" {
-				m.redirects.SetFilterText(filter)
-			}
-			// The list sizes its pages before counting the new items, so a
-			// list sized while empty would overflow the screen.
-			m.resizeList()
-			m.selectID(selectedID)
-			if m.status == "Loading redirects…" {
-				m.status = fmt.Sprintf("%d redirects", len(v.items))
-			}
-		}
-	case appliedMsg:
 		m.applying = false
+		m.ready = false
+		m.lastReport = v.report
 		if m.applyCancel != nil {
 			m.applyCancel()
 			m.applyCancel = nil
@@ -365,29 +419,23 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.mode = listMode
 		m.plan = planner.Plan{}
 		if errors.Is(v.err, context.Canceled) {
-			m.err = nil
 			m.interrupted = true
 			m.status = "Stopped waiting locally; a submitted Cloudflare operation may still finish. Press q/esc to exit, then reopen to verify."
 			break
 		}
 		if v.err != nil {
-			m.err = v.err
+			m.pushError(v.err)
+			m.unresolved = m.unresolved || reportUnresolved(v.report)
 			m.status = "Apply failed"
 		} else {
-			m.err = nil
 			m.status = "Plan applied"
 		}
-		// Reload remote state on success or failure so the editor cannot
-		// silently retry an invalid plan.
-		m.loading = true
-		cmds = append(cmds, m.load())
+		// A full read is mandatory even after failure. It is not proof that
+		// an unknown/pending asynchronous mutation has finished.
+		m.startLoad()
+		cmds = append(cmds, m.spin.Tick, m.load())
 	case tea.PasteMsg:
-		// Pastes are no longer key messages; route them to whichever text
-		// input currently accepts typing.
-		if m.applying || m.loading || m.interrupted || m.err != nil {
-			break
-		}
-		if m.mode == formMode || (m.mode == listMode && m.redirects.SettingFilter()) {
+		if !m.applying && !m.interrupted && m.err == nil && (m.mode == formMode || m.redirects.SettingFilter()) {
 			cmds = append(cmds, m.updateInput(v))
 		}
 	case tea.KeyPressMsg:
@@ -401,26 +449,21 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			break
 		}
-		if m.loading {
-			if key.Matches(v, m.keys.quit) {
-				return m, tea.Quit
-			}
-			break
-		}
 		if m.interrupted {
 			if key.Matches(v, m.keys.quit) || key.Matches(v, m.keys.cancel) {
+				m.cancel()
 				return m, tea.Quit
 			}
 			break
 		}
-		// A visible error is a modal screen: any key acknowledges it. The full
-		// message stays on screen until the user has read it.
+		// Error acknowledgement never changes scan authority. A background
+		// failure waits behind an unread apply error instead of replacing it.
 		if m.err != nil {
-			m.err = nil
+			m.err, m.nextErr = m.nextErr, nil
 			break
 		}
 		if m.mode == formMode {
-			if key.Matches(v, m.keys.cancel) {
+			if !m.canMutate() || key.Matches(v, m.keys.cancel) {
 				m.mode = listMode
 				m.source.Blur()
 				m.target.Blur()
@@ -439,34 +482,53 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			break
 		}
 		if m.mode == planMode {
+			if !m.canMutate() || key.Matches(v, m.keys.cancel) {
+				m.mode = listMode
+				m.plan = planner.Plan{}
+				break
+			}
 			if strings.EqualFold(v.String(), "y") {
-				ctx, cancel := context.WithCancel(context.Background())
+				ctx, cancel := context.WithCancel(m.ctx)
+				m.ready = false
+				m.applyGeneration++
 				m.applying = true
 				m.applyCancel = cancel
 				m.progress = &progressTracker{}
 				m.status = "Starting apply… · q/esc stops waiting locally"
 				cmds = append(cmds, m.spin.Tick, m.apply(ctx))
 			}
-			if key.Matches(v, m.keys.cancel) {
-				m.mode = listMode
-				m.plan = planner.Plan{}
+			break
+		}
+		if m.redirects.SettingFilter() {
+			if key.Matches(v, m.redirects.KeyMap.AcceptWhileFiltering) && m.redirects.FilterValue() != "" {
+				// Bubbles clears zero-result queries on every acceptance binding.
+				// A match can arrive on a later page or from an in-flight filter.
+				// Preserve the input/caret while leaving filter editing.
+				input := m.redirects.FilterInput
+				m.redirects.SetFilterState(list.FilterApplied)
+				m.redirects.FilterInput = input
+				m.redirects.FilterInput.Blur()
+				m.resizeList()
+			} else {
+				cmds = append(cmds, m.updateInput(v))
 			}
 			break
 		}
-
-		if m.redirects.SettingFilter() {
-			cmds = append(cmds, m.updateInput(v))
-			break
-		}
 		switch {
-		case key.Matches(v, m.keys.add):
+		case key.Matches(v, m.keys.quit):
+			m.cancel()
+			return m, tea.Quit
+		case key.Matches(v, m.keys.refresh):
+			m.startLoad()
+			cmds = append(cmds, m.spin.Tick, m.load())
+		case key.Matches(v, m.keys.add) && m.canMutate():
 			m.editing = false
 			m.source.SetValue("")
 			m.target.SetValue("")
 			m.target.Blur()
 			m.mode = formMode
 			cmds = append(cmds, m.source.Focus())
-		case key.Matches(v, m.keys.edit):
+		case key.Matches(v, m.keys.edit) && m.canMutate():
 			if item, ok := m.current(); ok {
 				m.editing = true
 				m.source.SetValue(item.Source)
@@ -475,17 +537,22 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.mode = formMode
 				cmds = append(cmds, m.source.Focus())
 			}
-		case key.Matches(v, m.keys.delete):
+		case key.Matches(v, m.keys.delete) && m.canMutate():
 			if item, ok := m.current(); ok {
 				p, err := planner.DeleteRedirect(m.items, item.ID)
 				m.openPlan(p, err)
 			}
 		default:
-			var cmd tea.Cmd
-			m.redirects, cmd = m.redirects.Update(v)
-			cmds = append(cmds, cmd)
+			cmds = append(cmds, m.updateList(v))
+		}
+	default:
+		// Route cursor/blink messages without coupling commands to a Program.
+		if !m.applying && !m.interrupted && m.err == nil {
+			cmds = append(cmds, m.updateInput(msg))
 		}
 	}
+	m.configureHelp()
+	m.resizeList()
 	return m, tea.Batch(cmds...)
 }
 
@@ -495,7 +562,7 @@ func (m *model) updateInput(msg tea.Msg) tea.Cmd {
 	var cmd tea.Cmd
 	switch {
 	case m.mode != formMode:
-		m.redirects, cmd = m.redirects.Update(msg)
+		return m.updateList(msg)
 	case m.source.Focused():
 		m.source, cmd = m.source.Update(msg)
 	default:
@@ -505,6 +572,11 @@ func (m *model) updateInput(msg tea.Msg) tea.Cmd {
 }
 
 func (m *model) makeFormPlan() {
+	if !m.canMutate() {
+		m.mode = listMode
+		m.plan = planner.Plan{}
+		return
+	}
 	var p planner.Plan
 	var err error
 	if m.editing {
@@ -520,6 +592,11 @@ func (m *model) makeFormPlan() {
 }
 
 func (m *model) openPlan(p planner.Plan, err error) {
+	if !m.canMutate() {
+		m.mode = listMode
+		m.plan = planner.Plan{}
+		return
+	}
 	if err != nil {
 		m.err = err
 		return
@@ -535,17 +612,6 @@ func (m model) current() (domain.Redirect, bool) {
 		return domain.Redirect{}, false
 	}
 	return item.redirect, true
-}
-
-func (m *model) selectID(id string) {
-	for index, item := range m.redirects.VisibleItems() {
-		redirect, ok := item.(redirectItem)
-		if ok && redirect.redirect.ID == id {
-			m.redirects.Select(index)
-			return
-		}
-	}
-	m.redirects.ResetSelected()
 }
 
 func (m model) View() tea.View {
@@ -571,9 +637,16 @@ func (m model) content() string {
 	case planMode:
 		body = m.planView()
 	default:
+		// Bubbles' empty/status labels describe this display. The scan scope
+		// above them identifies loaded/previous rows; never rewrite rendered
+		// labels globally, since comments and search input may contain them.
 		body = m.redirects.View()
+		if m.height >= 7 {
+			body += "\n" + m.listHelp()
+		}
 	}
-	state := safeTerminalText(m.status)
+	state, scope := m.scanText()
+	state, scope = safeTerminalText(state), safeTerminalText(scope)
 	if m.applying && m.progress != nil {
 		if progress := m.progress.get(); progress != "" {
 			state = safeTerminalText(progress) + " · q/esc stops waiting locally"
@@ -588,7 +661,13 @@ func (m model) content() string {
 		// full message stays on screen instead of flashing past in the status.
 		body = m.errorView()
 	}
-	return header + "\n" + m.styles.muted.Render(state) + "\n\n" + body
+	scope = ansi.Truncate(scope, max(1, m.width), "…")
+	content := header + "\n" + m.styles.muted.Render(state) + "\n" + m.styles.muted.Render(scope) + "\n\n" + body
+	lines := strings.Split(content, "\n")
+	for i := range lines {
+		lines[i] = ansi.Truncate(lines[i], max(1, m.width), "…")
+	}
+	return strings.Join(lines, "\n")
 }
 
 // errorView renders an error the user can read at their own pace. It is shown

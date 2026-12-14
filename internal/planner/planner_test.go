@@ -1,6 +1,8 @@
 package planner
 
 import (
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/koopycat/cf-redirect/internal/domain"
@@ -166,6 +168,87 @@ func TestImportAllExistingRowsReportsSkippedWithoutMutations(t *testing.T) {
 	}
 	if !plan.Empty() || plan.SkippedExisting != 1 {
 		t.Fatalf("plan = %#v", plan)
+	}
+}
+
+func TestImportUpsertExactMatchingPreservesFieldsAndOwnsCopies(t *testing.T) {
+	old := domain.Redirect{ID: "old", Source: "https://source.example/Path", Target: "https://target.example/old", StatusCode: 307, Comment: "keep all false options"}
+	omitted := old
+	omitted.ID, omitted.Source = "case-sensitive", "https://source.example/path"
+	unchanged := existing()
+	current := []domain.Redirect{old, omitted, unchanged}
+	candidate := domain.Redirect{ID: "ignore-import-id", Source: old.Source, Target: "https://target.example/new", StatusCode: 302,
+		IncludeSubdomains: true, SubpathMatching: true, PreserveQueryString: true, PreservePathSuffix: true, Comment: "ignore-import-comment"}
+	added := domain.Redirect{ID: "clear-import-id", Source: "source.example/Path", Target: "https://target.example/added", StatusCode: 308, Comment: "new comment"}
+	imported := []domain.Redirect{added, domain.New(unchanged.Source, unchanged.Target), candidate}
+	originalCurrent := append([]domain.Redirect(nil), current...)
+	originalImported := append([]domain.Redirect(nil), imported...)
+
+	plan, err := ImportUpsert(current, imported)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Changes) != 2 || plan.SkippedExisting != 1 {
+		t.Fatalf("plan = %#v", plan)
+	}
+	wantUpdated := old
+	wantUpdated.Target = candidate.Target
+	update := plan.Changes[0]
+	if update.Kind != Update || update.Before == nil || *update.Before != old || update.After == nil || *update.After != wantUpdated {
+		t.Fatalf("existing fields were changed beyond target: %#v", update)
+	}
+	wantAdded := added
+	wantAdded.ID, wantAdded.PreserveQueryString = "", true
+	add := plan.Changes[1]
+	if add.Kind != Add || add.Before != nil || add.After == nil || *add.After != wantAdded {
+		t.Fatalf("schemeless source must add, not replace another exact source: %#v", add)
+	}
+	if !reflect.DeepEqual(current, originalCurrent) || !reflect.DeepEqual(imported, originalImported) {
+		t.Fatal("import planning mutated an input snapshot")
+	}
+
+	reordered, err := ImportUpsert(current, []domain.Redirect{candidate, imported[1], added})
+	if err != nil || !reflect.DeepEqual(plan, reordered) {
+		t.Fatalf("import ordering changed deterministic plan: %#v, %v", reordered, err)
+	}
+	current[0].Target = "https://mutated.example"
+	imported[0].Comment = "mutated"
+	if *update.Before != old || *update.After != wantUpdated || *add.After != wantAdded {
+		t.Fatal("plan retained pointers into the caller's mutable input slices")
+	}
+}
+
+func TestImportUpsertRetainsValidationAndReturnsNoPartialPlan(t *testing.T) {
+	old := existing()
+	duplicateSource := old
+	duplicateSource.ID = "other-id"
+	duplicateID := old
+	duplicateID.Source = "https://other.example"
+	missingID := old
+	missingID.ID = ""
+	invalidCurrent := old
+	invalidCurrent.Target = "not-a-target-url"
+	validCandidate := domain.New("https://added.example", "https://target.example")
+	invalidCandidate := domain.New("https://invalid.example", "not-a-target-url")
+	for _, tc := range []struct {
+		name     string
+		current  []domain.Redirect
+		imported []domain.Redirect
+		wantErr  string
+	}{
+		{name: "duplicate current source", current: []domain.Redirect{old, duplicateSource}, wantErr: "duplicate current source"},
+		{name: "duplicate current ID", current: []domain.Redirect{old, duplicateID}, wantErr: "duplicate current item ID"},
+		{name: "missing current ID", current: []domain.Redirect{missingID}, wantErr: "has no item ID"},
+		{name: "invalid current before imported", current: []domain.Redirect{invalidCurrent}, imported: []domain.Redirect{invalidCandidate}, wantErr: "current redirect"},
+		{name: "invalid imported row", current: []domain.Redirect{old}, imported: []domain.Redirect{validCandidate, invalidCandidate}, wantErr: "import source"},
+		{name: "duplicate imported row", imported: []domain.Redirect{validCandidate, validCandidate}, wantErr: "duplicate imported source"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := ImportUpsert(tc.current, tc.imported)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) || !plan.Empty() || plan.SkippedExisting != 0 {
+				t.Fatalf("plan/error = %#v, %v; want %q", plan, err, tc.wantErr)
+			}
+		})
 	}
 }
 
